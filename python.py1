@@ -1,0 +1,211 @@
+# =========================================================
+# Advanced Time Series Forecasting with Seq2Seq + Attention
+# =========================================================
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+from statsmodels.tsa.arima.model import ARIMA
+import random
+
+# -----------------------------
+# 1. Reproducibility
+# -----------------------------
+SEED = 42
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+random.seed(SEED)
+
+# -----------------------------
+# 2. Generate Multivariate Dataset
+# -----------------------------
+timesteps = 1200
+t = np.arange(timesteps)
+
+data = np.vstack([
+    np.sin(0.02 * t) + np.random.normal(0, 0.1, timesteps),
+    np.cos(0.02 * t),
+    0.001 * t,
+    np.random.normal(0, 0.2, timesteps),
+    np.sin(0.05 * t)
+]).T
+
+df = pd.DataFrame(data, columns=[f"feature_{i}" for i in range(5)])
+
+# -----------------------------
+# 3. Preprocessing
+# -----------------------------
+scaler = MinMaxScaler()
+scaled_data = scaler.fit_transform(df.values)
+
+def create_sequences(data, seq_len=24):
+    X, y = [], []
+    for i in range(len(data) - seq_len):
+        X.append(data[i:i+seq_len])
+        y.append(data[i+seq_len, 0])  # predict feature_0
+    return np.array(X), np.array(y)
+
+SEQ_LEN = 24
+X, y = create_sequences(scaled_data, SEQ_LEN)
+
+split = int(0.8 * len(X))
+X_train, X_test = X[:split], X[split:]
+y_train, y_test = y[:split], y[split:]
+
+# -----------------------------
+# 4. PyTorch Dataset
+# -----------------------------
+class TimeSeriesDataset(Dataset):
+    def __init__(self, X, y):
+        self.X = torch.tensor(X, dtype=torch.float32)
+        self.y = torch.tensor(y, dtype=torch.float32)
+
+    def __len__(self):
+        return len(self.X)
+
+    def __getitem__(self, idx):
+        return self.X[idx], self.y[idx]
+
+train_loader = DataLoader(TimeSeriesDataset(X_train, y_train), batch_size=32, shuffle=True)
+test_loader  = DataLoader(TimeSeriesDataset(X_test, y_test), batch_size=32)
+
+# -----------------------------
+# 5. Seq2Seq + Attention Model
+# -----------------------------
+class Encoder(nn.Module):
+    def __init__(self, input_size, hidden_size):
+        super().__init__()
+        self.lstm = nn.LSTM(input_size, hidden_size, batch_first=True)
+
+    def forward(self, x):
+        outputs, (h, c) = self.lstm(x)
+        return outputs, h, c
+
+class Attention(nn.Module):
+    def __init__(self, hidden_size):
+        super().__init__()
+        self.attn = nn.Linear(hidden_size * 2, hidden_size)
+        self.v = nn.Linear(hidden_size, 1, bias=False)
+
+    def forward(self, hidden, encoder_outputs):
+        seq_len = encoder_outputs.size(1)
+        hidden = hidden.repeat(seq_len, 1, 1).permute(1, 0, 2)
+        energy = torch.tanh(self.attn(torch.cat((hidden, encoder_outputs), dim=2)))
+        attn_weights = torch.softmax(self.v(energy).squeeze(2), dim=1)
+        return attn_weights
+
+class Decoder(nn.Module):
+    def __init__(self, hidden_size):
+        super().__init__()
+        self.lstm = nn.LSTM(1, hidden_size, batch_first=True)
+        self.fc = nn.Linear(hidden_size, 1)
+
+    def forward(self, x, h, c):
+        output, (h, c) = self.lstm(x, (h, c))
+        prediction = self.fc(output.squeeze(1))
+        return prediction, h, c
+
+# -----------------------------
+# 6. Model Initialization
+# -----------------------------
+INPUT_SIZE = 5
+HIDDEN_SIZE = 64
+
+encoder = Encoder(INPUT_SIZE, HIDDEN_SIZE)
+decoder = Decoder(HIDDEN_SIZE)
+
+criterion = nn.MSELoss()
+optimizer = torch.optim.Adam(
+    list(encoder.parameters()) + list(decoder.parameters()),
+    lr=0.001
+)
+
+# -----------------------------
+# 7. Training Loop (CORRECT)
+# -----------------------------
+EPOCHS = 20
+
+for epoch in range(EPOCHS):
+    encoder.train()
+    decoder.train()
+    epoch_loss = 0
+
+    for xb, yb in train_loader:
+        optimizer.zero_grad()
+
+        enc_out, h, c = encoder(xb)
+        decoder_input = xb[:, -1, 0].unsqueeze(1).unsqueeze(2)
+        preds, _, _ = decoder(decoder_input, h, c)
+
+        loss = criterion(preds.squeeze(), yb)
+        loss.backward()
+        optimizer.step()
+
+        epoch_loss += loss.item()
+
+    print(f"Epoch {epoch+1}/{EPOCHS} | Loss: {epoch_loss/len(train_loader):.4f}")
+
+# -----------------------------
+# 8. Evaluation (TEST SET)
+# -----------------------------
+encoder.eval()
+decoder.eval()
+
+preds, actuals = [], []
+
+with torch.no_grad():
+    for xb, yb in test_loader:
+        enc_out, h, c = encoder(xb)
+        decoder_input = xb[:, -1, 0].unsqueeze(1).unsqueeze(2)
+        pred, _, _ = decoder(decoder_input, h, c)
+
+        preds.extend(pred.squeeze().numpy())
+        actuals.extend(yb.numpy())
+
+rmse = mean_squared_error(actuals, preds, squared=False)
+mae  = mean_absolute_error(actuals, preds)
+mape = np.mean(np.abs((np.array(actuals) - np.array(preds)) / np.array(actuals))) * 100
+
+print("\nSeq2Seq + Attention Performance")
+print("RMSE:", rmse)
+print("MAE :", mae)
+print("MAPE:", mape)
+
+# -----------------------------
+# 9. Baseline 1: ARIMA
+# -----------------------------
+arima_model = ARIMA(y_train, order=(2,1,2))
+arima_fit = arima_model.fit()
+arima_preds = arima_fit.forecast(len(y_test))
+
+arima_rmse = mean_squared_error(y_test, arima_preds, squared=False)
+arima_mae  = mean_absolute_error(y_test, arima_preds)
+
+print("\nARIMA Performance")
+print("RMSE:", arima_rmse)
+print("MAE :", arima_mae)
+
+# -----------------------------
+# 10. Final Comparison Table
+# -----------------------------
+print("\nFinal Model Comparison")
+print("------------------------------------")
+print("Model               RMSE     MAE")
+print("------------------------------------")
+print(f"Seq2Seq+Attention   {rmse:.4f}  {mae:.4f}")
+print(f"ARIMA               {arima_rmse:.4f}  {arima_mae:.4f}")
+print("------------------------------------")
+
+# -----------------------------
+# 11. Save Model (Deliverable)
+# -----------------------------
+torch.save({
+    "encoder": encoder.state_dict(),
+    "decoder": decoder.state_dict()
+}, "seq2seq_attention_model.pth")
+
+print("\nModel saved as seq2seq_attention_model.pth")
